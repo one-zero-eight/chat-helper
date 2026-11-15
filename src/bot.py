@@ -5,7 +5,6 @@ import re
 from io import BytesIO
 
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
@@ -23,9 +22,11 @@ from PIL.JpegPresets import presets
 from src.avatar import generate_avatar
 from src.color import pick_stable_random
 from src.parse_chat_name import get_course_name, get_semester
+from src.session import create_session
 
 API_TOKEN = os.getenv("TELEGRAM_API_TOKEN")
 PROXY_URL = os.getenv("TELEGRAM_PROXY_URL")
+PROXY_CA = os.getenv("TELEGRAM_PROXY_CA")
 
 if not API_TOKEN:
     raise ValueError("TELEGRAM_API_TOKEN is not set")
@@ -35,7 +36,7 @@ logging.basicConfig(level=logging.INFO)
 
 if PROXY_URL:
     logging.info("Using proxy")
-    session = AiohttpSession(proxy=PROXY_URL)
+    session = create_session(PROXY_URL, ca_file=PROXY_CA)
 else:
     session = None
 
