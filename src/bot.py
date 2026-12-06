@@ -3,9 +3,10 @@ import logging
 import os
 import re
 from io import BytesIO
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.enums import ChatMemberStatus
+from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
@@ -20,9 +21,11 @@ from aiogram.utils.formatting import Text
 from PIL.JpegPresets import presets
 
 from src.avatar import generate_avatar
+from src.chat_settings import ChatSettings
 from src.color import pick_stable_random
 from src.parse_chat_name import get_course_name, get_semester
 from src.session import create_session
+from src.spam import SPAM_THRESHOLD, spam_probability
 
 API_TOKEN = os.getenv("TELEGRAM_API_TOKEN")
 PROXY_URL = os.getenv("TELEGRAM_PROXY_URL")
@@ -42,6 +45,7 @@ else:
 
 bot = Bot(token=API_TOKEN, session=session)
 dp = Dispatcher()
+chat_settings = ChatSettings(Path(os.getenv("DATA_DIR") or "data") / "chat_settings.sqlite3")
 image_generation_text = """Для генерации персонализированной аватарки отправьте сообщение:
 <pre><code>\
 /set_image
@@ -83,7 +87,8 @@ async def handle_start_command(message: types.Message, bot: Bot):
     text = (
         "Привет 👋\n\n"
         "Я бот от команды @one_zero_eight, удаляю уведомления о входе и выходе участников в чатах. "
-        "Также я умею генерировать аватарку для чата (/set_image).\n\n"
+        "Также я умею генерировать аватарку для чата (/set_image).\n"
+        "Могу удалять спам: администратор включает это командой /antispam.\n\n"
         "Для того, чтобы я мог удалять уведомления о входе и выходе участников, назначьте меня администратором.\n"
         'Чтобы я сразу стал администратором в группе, нажмите на кнопку ниже, или добавьте меня в чат через "Информацию о боте" сверху (там где моё имя).'
     )
@@ -96,6 +101,75 @@ async def handle_start_command(message: types.Message, bot: Bot):
             ]
         ),
     )
+
+
+class SpamModeCallbackData(CallbackData, prefix="spam_mode"):
+    mode: str
+
+
+SPAM_MODE_TITLES = {"off": "Выключено", "silent": "Тихий режим: только лог", "ban": "Удалять и банить"}
+
+
+async def _is_chat_admin(chat_id: int, message: types.Message | None, user_id: int) -> bool:
+    if message is not None and message.sender_chat and message.sender_chat.id == chat_id:
+        return True  # anonymous admin
+    chat_member = await bot.get_chat_member(chat_id, user_id)
+    return chat_member.status == ChatMemberStatus.ADMINISTRATOR or chat_member.status == ChatMemberStatus.CREATOR
+
+
+def _spam_mode_text_and_markup(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    current = chat_settings.get_spam_mode(chat_id)
+    text = (
+        f"Антиспам: {SPAM_MODE_TITLES[current]}\n\n"
+        "Тихий режим ничего не удаляет, только пишет в лог бота. "
+        "«Удалять и банить» удаляет сообщение и банит отправителя."
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=("✅ " if m == current else "") + title,
+                    callback_data=SpamModeCallbackData(mode=m).pack(),
+                )
+            ]
+            for m, title in SPAM_MODE_TITLES.items()
+        ]
+    )
+    return text, markup
+
+
+@dp.message(Command("antispam"))
+async def handle_antispam_command(message: types.Message):
+    if message.chat.type == ChatType.PRIVATE:
+        await message.answer("Команда работает в группах: добавьте меня в группу и вызовите /antispam там.")
+        return
+    if message.from_user is None or not await _is_chat_admin(message.chat.id, message, message.from_user.id):
+        await message.answer("Настраивать антиспам могут только администраторы чата.")
+        return
+    text, markup = _spam_mode_text_and_markup(message.chat.id)
+    await message.answer(text, reply_markup=markup)
+
+
+@dp.callback_query(SpamModeCallbackData.filter())
+async def handle_antispam_callback(callback_query: CallbackQuery, callback_data: SpamModeCallbackData):
+    message = callback_query.message
+    if not isinstance(message, types.Message):
+        await callback_query.answer()
+        return
+    chat_id, user_id = message.chat.id, callback_query.from_user.id
+    if not await _is_chat_admin(chat_id, None, user_id):
+        await callback_query.answer("Только для администраторов", show_alert=True)
+        return
+    await callback_query.answer()
+    if callback_data.mode not in SPAM_MODE_TITLES:
+        return
+    chat_settings.set_spam_mode(chat_id, callback_data.mode)  # ty: ignore[invalid-argument-type]
+    text, markup = _spam_mode_text_and_markup(chat_id)
+    try:
+        await message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as e:
+        logging.warning(f"antispam menu edit failed: {e}")
+    logging.info(f"spam mode set: {chat_id=} mode={callback_data.mode} by {user_id=}")
 
 
 @dp.message(Command("set_image"))
@@ -262,7 +336,8 @@ async def handle_bot_added_to_chat(message: types.Message):
     text = (
         "Привет 👋\n\n"
         "Я бот от команды @one_zero_eight, удаляю уведомления о входе и выходе участников в чатах. "
-        "Также я умею генерировать аватарку для чата (/set_image).\n\n"
+        "Также я умею генерировать аватарку для чата (/set_image).\n"
+        "Могу удалять спам: администратор включает это командой /antispam.\n\n"
     )
     bot_chat_member = await bot.get_chat_member(message.chat.id, bot.id)
     if bot_chat_member.status != ChatMemberStatus.ADMINISTRATOR:
@@ -283,6 +358,39 @@ async def handle_bot_added_to_chat(message: types.Message):
             chat_id=message.chat.id,
             photo=BufferedInputFile(avatar_bytes, "avatar.jpeg"),
         )
+
+
+@dp.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}) & (F.text | F.caption))
+async def handle_possible_spam(message: types.Message):
+    mode = chat_settings.get_spam_mode(message.chat.id)
+    if mode == "off":
+        return
+    if message.from_user is None or message.from_user.is_bot or message.sender_chat is not None:
+        return
+    if message.is_automatic_forward:
+        return
+    text = message.text or message.caption
+    if not text or text.startswith("/"):
+        return
+    p = spam_probability(text)
+    if p < SPAM_THRESHOLD:
+        return
+    if await _is_chat_admin(message.chat.id, None, message.from_user.id):
+        return
+    logging.info(
+        f"spam detected: {mode=} chat_id={message.chat.id} message_id={message.message_id} "
+        f"user_id={message.from_user.id} p={p:.3f} text={text[:200]!r}"
+    )
+    if mode == "silent":
+        return
+    try:
+        await message.delete()
+    except TelegramBadRequest as e:
+        logging.warning(f"spam action failed: delete chat_id={message.chat.id} message_id={message.message_id} {e}")
+    try:
+        await bot.ban_chat_member(message.chat.id, message.from_user.id)
+    except TelegramBadRequest as e:
+        logging.warning(f"spam action failed: ban chat_id={message.chat.id} user_id={message.from_user.id} {e}")
 
 
 async def main() -> None:

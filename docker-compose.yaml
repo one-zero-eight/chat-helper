@@ -10,6 +10,8 @@ services:
     environment:
       TELEGRAM_API_TOKEN: $TELEGRAM_API_TOKEN
       TELEGRAM_PROXY_URL: $TELEGRAM_PROXY_URL
+    volumes:
+      - bot-data:/app/data
     deploy:
       # Change limits if project needs more RAM, though try to stay within limits
       resources:
@@ -17,3 +19,6 @@ services:
           memory: 1g
         reservations:
           memory: 500m
+
+volumes:
+  bot-data: {}
